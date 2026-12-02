@@ -44,6 +44,7 @@ function App(){
  const scanVideoRef=useRef(null);
  const cameraReaderRef=useRef(null);
  const lastCameraCodeRef=useRef({code:'',at:0});
+ const scanSessionInitRef=useRef(null);
  const refresh=async()=>{setReceipts(await allReceipts());setFiveSRecords(await allFiveS());const sessions=await allScanSessions();setScanSessions(sessions);setActiveScanSession(sessions.find(x=>x.status==='active')||null);};
  useEffect(()=>{if(!userProfile)return;const display=userProfile.displayName||userProfile.username||authUser?.email||'';setExcelReceiver(v=>v||display);setReceipt(r=>r.receiver?r:{...r,receiver:display});},[userProfile?.uid]);useEffect(()=>{if(!authReady||!authUser||!userProfile)return;(async()=>{const changed=await migrateLegacyLpns();await refresh();if(changed) setNotice(`ปรับ LPN เดิมเป็นรหัส RM แล้ว ${changed} เอกสาร — รหัสเดิมย้ายไปช่อง Location`);})().catch(()=>setNotice('เปิดฐานข้อมูลในเบราว์เซอร์ไม่สำเร็จ'));},[authReady,authUser,userProfile]);
  useEffect(()=>{if(authUser&&userProfile)writeAudit(userProfile,'auth.login','session',authUser.uid,{}).catch(()=>{});},[authUser?.uid,userProfile?.uid]);
@@ -183,25 +184,50 @@ function App(){
     }
     return matches;
   };
+  const ensureActiveScanSession=async()=>{
+    if(scanSessionInitRef.current)return scanSessionInitRef.current;
+    scanSessionInitRef.current=(async()=>{
+      const sessions=await allScanSessions();
+      const date=today();
+      let active=sessions.find(x=>x.date===date&&x.status==='active')||null;
+      if(!active){
+        for(const old of sessions.filter(x=>x.status==='active'&&x.date!==date)){
+          const closed={...old,status:'completed',endedAt:old.endedAt||new Date().toISOString(),autoClosed:true,updatedAt:new Date().toISOString()};
+          await saveScanSession(closed);
+        }
+        const todays=sessions.filter(x=>x.date===date);
+        const round=Math.max(0,...todays.map(x=>Number(x.round)||0))+1;
+        active={id:newId(),date,round,name:`สแกนอัตโนมัติ ${date}`,status:'active',records:[],startedAt:new Date().toISOString(),startedBy:userProfile?.displayName||userProfile?.username||'ระบบอัตโนมัติ',startedByUid:authUser?.uid||'',updatedAt:new Date().toISOString(),autoStarted:true};
+        await saveScanSession(active);
+        await audit('scanner.auto_session_start','scanSession',active.id,{date,round});
+      }
+      const latest=await allScanSessions();
+      setScanSessions(latest);
+      setActiveScanSession(active);
+      return active;
+    })();
+    try{return await scanSessionInitRef.current;}
+    finally{scanSessionInitRef.current=null;}
+  };
   const recordScan=async(rawCode,source='manual')=>{
     const code=String(rawCode||'').trim().toUpperCase();
     if(!code){setScanMessage('กรุณาสแกนหรือกรอกรหัส LPN');return;}
-    if(!activeScanSession||activeScanSession.status!=='active'){setScanMessage('กรุณากดเริ่มรอบสแกนก่อน');return;}
+    const scanSession=activeScanSession?.status==='active'?activeScanSession:await ensureActiveScanSession();
+    if(!scanSession){setScanMessage('เปิดรอบสแกนอัตโนมัติไม่สำเร็จ กรุณาลองใหม่');return;}
     const matches=lookupScannedProduct(code);setScanResults(matches);
     if(!matches.length){setScanMessage(`ไม่พบสินค้าในข้อมูลที่บันทึกไว้สำหรับรหัส ${code}`);return;}
     if(matches.length>1){setScanMessage(`รหัส ${code} ตรงกับหลายรายการ กรุณาตรวจสอบ LPN ในข้อมูลรับเข้า`);return;}
     const {r,item}=matches[0];const lpn=String(item.lpn||'').trim().toUpperCase();
     if(!lpn){setScanMessage('รายการนี้ไม่มี LPN จึงไม่สามารถใช้ตรวจรายการซ้ำได้');return;}
-    const already=(activeScanSession.records||[]).some(x=>String(x.lpn||'').toUpperCase()===lpn);
+    const already=(scanSession.records||[]).some(x=>String(x.lpn||'').toUpperCase()===lpn);
     if(already){setScanMessage(`พบ LPN ซ้ำ! ${lpn} ถูกสแกนแล้วในรอบนี้ ระบบไม่นับซ้ำ`);notify(`LPN ${lpn} ถูกสแกนแล้วในรอบนี้`);return;}
     const record={id:newId(),code,lpn,receiptId:r.id,receiptNo:r.receiptNo||'',receiptDate:r.date||'',productName:item.name||'',sabCode:item.sabCode||item.sku||'',lot:item.lot||'',qty:item.qty??'',unit:item.unit||'',weight:Number(item.weight)||0,location:item.location||'',vehicle:item.vehicle||'',source,scannedAt:new Date().toISOString(),scannedBy:userProfile?.displayName||userProfile?.username||authUser?.email||'',scannedByUid:authUser?.uid||''};
-    const updated={...activeScanSession,records:[...(activeScanSession.records||[]),record],updatedAt:new Date().toISOString()};
+    const updated={...scanSession,records:[...(scanSession.records||[]),record],updatedAt:new Date().toISOString()};
     await saveScanSession(updated);setActiveScanSession(updated);setScanSessions(await allScanSessions());setScanMessage(`สแกนสำเร็จ: ${lpn} · ${item.name||'สินค้า'}`);setScanCode('');setScanResults(matches);await audit('scanner.scan','scanSession',updated.id,{lpn,round:updated.round,source});
   };
   const findScannedProduct=(rawCode)=>recordScan(rawCode,'manual');
-  const startScanRound=async()=>{if(activeScanSession?.status==='active'){notify('มีรอบสแกนที่กำลังดำเนินการอยู่');return;}const todays=scanSessions.filter(x=>x.date===today());const round=Math.max(0,...todays.map(x=>Number(x.round)||0))+1;const session={id:newId(),date:today(),round,name:`รอบที่ ${round}`,status:'active',records:[],startedAt:new Date().toISOString(),startedBy:userProfile?.displayName||userProfile?.username||'',startedByUid:authUser?.uid||'',updatedAt:new Date().toISOString()};await saveScanSession(session);setActiveScanSession(session);setScanSessions(await allScanSessions());setScanMessage(`เริ่มรอบสแกนที่ ${round} แล้ว`);await audit('scanner.round_start','scanSession',session.id,{round});};
-  const endScanRound=async()=>{if(!activeScanSession)return;if(!confirm(`จบรอบที่ ${activeScanSession.round} จำนวน ${(activeScanSession.records||[]).length} พาเลทใช่หรือไม่?`))return;const ended={...activeScanSession,status:'completed',endedAt:new Date().toISOString(),endedBy:userProfile?.displayName||userProfile?.username||'',endedByUid:authUser?.uid||'',updatedAt:new Date().toISOString()};await saveScanSession(ended);setActiveScanSession(null);setScanSessions(await allScanSessions());setCameraOn(false);setScanMessage(`จบรอบที่ ${ended.round} แล้ว`);await audit('scanner.round_end','scanSession',ended.id,{round:ended.round,count:ended.records.length});};
   const exportScanExcel=()=>{const sessions=scanSessions.filter(x=>x.date===scanExportDate&&(scanExportSession==='all'||x.id===scanExportSession));const rows=sessions.flatMap(session=>(session.records||[]).map(rec=>({'วันที่':session.date,'รอบ':session.name,'เวลา':new Date(rec.scannedAt).toLocaleTimeString('th-TH'),'LPN':rec.lpn,'ชื่อสินค้า':rec.productName,'SAB Code':rec.sabCode,'LOT':rec.lot,'จำนวน':rec.qty,'หน่วย':rec.unit,'น้ำหนัก (กก.)':rec.weight,'Location':rec.location,'ทะเบียนรถ':rec.vehicle,'เลขที่เอกสาร':rec.receiptNo,'ผู้สแกน':rec.scannedBy,'ช่องทาง':rec.source==='camera'?'กล้องมือถือ':'เครื่องสแกน/กรอก'})));const summary=sessions.map(session=>({'วันที่':session.date,'รอบ':session.name,'สถานะ':session.status==='active'?'กำลังสแกน':'จบแล้ว','จำนวนพาเลท':(session.records||[]).length,'น้ำหนักรวม (กก.)':(session.records||[]).reduce((n,x)=>n+(Number(x.weight)||0),0),'เริ่มโดย':session.startedBy||'','เริ่มเวลา':session.startedAt||'','จบเวลา':session.endedAt||''}));const wb=XLSX.utils.book_new();const ws=XLSX.utils.json_to_sheet(rows);ws['!cols']=[{wch:13},{wch:12},{wch:12},{wch:20},{wch:30},{wch:20},{wch:16},{wch:12},{wch:10},{wch:16},{wch:16},{wch:18},{wch:22},{wch:22},{wch:20}];XLSX.utils.book_append_sheet(wb,ws,'รายการสแกน');XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(summary),'สรุปรอบ');XLSX.writeFile(wb,`PCG-scan-${scanExportDate}${scanExportSession==='all'?'':'-round'}.xlsx`);notify(`ส่งออก Excel แล้ว ${rows.length} รายการ`);};
+  useEffect(()=>{if(page==='scan'&&showApp&&authUser?.uid){ensureActiveScanSession().catch(()=>setScanMessage('เตรียมรอบสแกนอัตโนมัติไม่สำเร็จ กรุณาออกจากหน้าแล้วเข้าใหม่'));}},[page,showApp,authUser?.uid]);
   useEffect(()=>{if(page==='scan'&&showApp){const t=setTimeout(()=>scanInputRef.current?.focus(),100);return ()=>clearTimeout(t);}},[page,showApp]);
   useEffect(()=>{if(!cameraOn||!scanVideoRef.current)return;let controls;let cancelled=false;const reader=new BrowserMultiFormatReader();cameraReaderRef.current=reader;reader.decodeFromConstraints({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}},scanVideoRef.current,(result,error,ctrl)=>{controls=ctrl;if(cancelled||!result)return;const code=result.getText();const now=Date.now();if(lastCameraCodeRef.current.code===code&&now-lastCameraCodeRef.current.at<1800)return;lastCameraCodeRef.current={code,at:now};recordScan(code,'camera');}).catch(err=>{setCameraOn(false);notify(err?.name==='NotAllowedError'?'กรุณาอนุญาตให้ Safari ใช้กล้องในการตั้งค่า iPhone':'เปิดกล้องไม่สำเร็จ กรุณาใช้ Safari ผ่าน HTTPS และอนุญาตสิทธิ์กล้อง');});return()=>{cancelled=true;try{controls?.stop();reader.reset();}catch{}cameraReaderRef.current=null;};},[cameraOn,activeScanSession?.id,receipts]);
  const doBootstrapAdmin=async(e)=>{e.preventDefault();setBusy(true);try{const email=bootstrapForm.email.trim().toLowerCase();const response=await fetch('/api/bootstrap-admin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,employeeCode:bootstrapForm.employeeCode,displayName:bootstrapForm.displayName,password:bootstrapForm.password,secret:bootstrapForm.secret})});const result=await response.json();if(!response.ok)throw new Error(result.error||'สร้าง Admin ไม่สำเร็จ');await signInWithEmailAndPassword(auth,email,bootstrapForm.password);setBootstrapOpen(false);setLoginOpen(false);notify('สร้าง Admin คนแรกและเข้าสู่ระบบสำเร็จ');}catch(err){setNotice('ตั้งค่า Admin ไม่สำเร็จ: '+(err.message||err.code));}finally{setBusy(false);}};
@@ -223,18 +249,21 @@ function App(){
   <div className="content">
   {page==='scan'&&<><div className="page-heading"><div><div className="eyebrow">PCG MOBILE SCANNER / STOCK COUNT</div><h1>สแกนบาร์โค้ตสินค้า</h1><p>ใช้กล้องมือถือหรือเครื่องสแกน USB/Bluetooth บันทึกพาเลทเป็นรอบ และส่งออก Excel แยกตามวัน/รอบ</p></div></div>
     <div className="form-card scanner-session-card" style={{marginBottom:20}}>
-      <div className="section-heading" style={{marginTop:0}}><div><h2>{activeScanSession?`กำลังสแกน · ${activeScanSession.name}`:'ยังไม่มีรอบสแกนที่กำลังทำงาน'}</h2><p>{activeScanSession?`เริ่ม ${new Date(activeScanSession.startedAt).toLocaleString('th-TH')} · ผู้เริ่ม ${activeScanSession.startedBy||'—'}`:'กดเริ่มรอบก่อนสแกนสินค้า ระบบจะป้องกัน LPN ซ้ำภายในรอบเดียวกัน'}</p></div><span className={`status-pill ${activeScanSession?'confirmed':'draft'}`}>{activeScanSession?'กำลังสแกน':'รอเริ่มรอบ'}</span></div>
+      <div className="section-heading" style={{marginTop:0}}>
+        <div><h2>{activeScanSession?'ระบบพร้อมสแกน · บันทึกอัตโนมัติ':'กำลังเตรียมระบบสแกน…'}</h2>
+        <p>{activeScanSession?`รอบประจำวัน ${activeScanSession.date} · สแกนได้ทันที ไม่ต้องเริ่มหรือจบรอบ`:'ระบบกำลังสร้างรอบสแกนให้อัตโนมัติ'}</p></div>
+        <span className={`status-pill ${activeScanSession?'confirmed':'draft'}`}>{activeScanSession?'พร้อมสแกน':'กำลังเตรียม'}</span>
+      </div>
       <div className="stat-grid"><Stat icon={<Boxes/>} label="พาเลทในรอบนี้" value={(activeScanSession?.records||[]).length} hint="ไม่นับ LPN ซ้ำ"/><Stat icon={<PackagePlus/>} label="น้ำหนักรวม" value={(activeScanSession?.records||[]).reduce((n,x)=>n+(Number(x.weight)||0),0).toLocaleString()} hint="กิโลกรัม"/><Stat icon={<ClipboardList/>} label="จำนวน LOT" value={new Set((activeScanSession?.records||[]).map(x=>x.lot).filter(Boolean)).size} hint="ในรอบนี้"/></div>
-      <div className="bottom-actions"><button className="btn btn-primary" disabled={!!activeScanSession} onClick={startScanRound}><Plus size={16}/> เริ่มรอบสแกน</button><button className="btn btn-outline danger" disabled={!activeScanSession} onClick={endScanRound}>จบรอบสแกน</button></div>
     </div>
-    <div className="form-card" style={{maxWidth:1000,marginBottom:20}}><div className="card-title"><Camera size={20}/><div><h2>สแกนด้วยกล้องมือถือ</h2><p>เปิดผ่าน HTTPS บน iPhone หรือ Android และอนุญาตการใช้กล้อง เมื่อสแกนสำเร็จระบบจะบันทึกเข้ารอบปัจจุบัน</p></div></div>
+    <div className="form-card" style={{maxWidth:1000,marginBottom:20}}><div className="card-title"><Camera size={20}/><div><h2>สแกนด้วยกล้องมือถือ</h2><p>แตะเปิดกล้องเพื่ออนุญาต iPhone/Android ครั้งแรก จากนั้นสแกนแล้วบันทึกอัตโนมัติ ไม่ต้องเริ่มรอบ</p></div></div>
       {cameraOn&&<div style={{maxWidth:560,margin:'0 auto 14px',background:'#0b1728',borderRadius:14,overflow:'hidden'}}><video ref={scanVideoRef} muted playsInline style={{width:'100%',display:'block',minHeight:220,objectFit:'cover'}}/><div style={{color:'#fff',padding:8,textAlign:'center',fontSize:13}}>เล็งกรอบกล้องไปที่บาร์โค้ต LPN</div></div>}
-      <div className="bottom-actions"><button className="btn btn-primary" disabled={!activeScanSession} onClick={()=>setCameraOn(v=>!v)}><Camera size={16}/>{cameraOn?'ปิดกล้อง':'เปิดกล้องมือถือ'}</button><span className="hint">{!activeScanSession?'ต้องเริ่มรอบก่อนเปิดกล้อง':'รองรับกล้องหลังบนอุปกรณ์ที่อนุญาตสิทธิ์กล้อง'}</span></div>
+      <div className="bottom-actions"><button className="btn btn-primary" onClick={async()=>{if(!activeScanSession)await ensureActiveScanSession();setCameraOn(v=>!v);}}><Camera size={16}/>{cameraOn?'ปิดกล้อง':'เปิดกล้องมือถือ'}</button><span className="hint">iPhone: แตะเปิดกล้องและอนุญาตสิทธิ์ครั้งแรก · รองรับกล้องหลังผ่าน Safari/HTTPS</span></div>
     </div>
-    <div className="form-card" style={{maxWidth:1000,marginBottom:20}}><div className="card-title"><Search size={20}/><div><h2>สแกนด้วยเครื่อง USB/Bluetooth หรือกรอกรหัส</h2><p>เครื่องสแกนจะพิมพ์ LPN ลงช่องนี้ แล้วกด Enter เพื่อบันทึกเข้ารอบ</p></div></div>
-      <form onSubmit={e=>{e.preventDefault();recordScan(scanCode,'manual');}} style={{display:'flex',gap:10,flexWrap:'wrap'}}><input ref={scanInputRef} value={scanCode} onChange={e=>{setScanCode(e.target.value);setScanMessage('');}} placeholder="สแกนหรือกรอก LPN เช่น RM202611140001" aria-label="รหัส LPN" style={{flex:'1 1 300px',minWidth:0,fontSize:19,padding:'15px 16px',border:'1px solid #cbd5e1',borderRadius:10}}/><button className="btn btn-primary" type="submit" disabled={!activeScanSession}><Search size={16}/> บันทึกการสแกน</button><button className="btn btn-outline" type="button" onClick={()=>{setScanCode('');setScanMessage('');scanInputRef.current?.focus();}}>ล้าง</button></form>
+    <div className="form-card" style={{maxWidth:1000,marginBottom:20}}><div className="card-title"><Search size={20}/><div><h2>สแกนด้วยเครื่อง USB/Bluetooth หรือกรอกรหัส</h2><p>เครื่องสแกน USB/Bluetooth อ่าน LPN แล้วกด Enter เพื่อบันทึกอัตโนมัติ ไม่ต้องกดเริ่มรอบ</p></div></div>
+      <form onSubmit={e=>{e.preventDefault();recordScan(scanCode,'manual');}} style={{display:'flex',gap:10,flexWrap:'wrap'}}><input ref={scanInputRef} value={scanCode} onChange={e=>{setScanCode(e.target.value);setScanMessage('');}} placeholder="สแกนหรือกรอก LPN เช่น RM202611140001" aria-label="รหัส LPN" style={{flex:'1 1 300px',minWidth:0,fontSize:19,padding:'15px 16px',border:'1px solid #cbd5e1',borderRadius:10}}/><button className="btn btn-primary" type="submit"><Search size={16}/> บันทึกการสแกน</button><button className="btn btn-outline" type="button" onClick={()=>{setScanCode('');setScanMessage('');scanInputRef.current?.focus();}}>ล้าง</button></form>
     </div>
-    {scanMessage&&<div className="warning-box" role="status"><ShieldAlert size={18}/><div><b>{scanMessage}</b><p>ตรวจสอบ LPN และสถานะรอบสแกนก่อนดำเนินการต่อ</p></div></div>}
+    {scanMessage&&<div className="warning-box" role="status"><ShieldAlert size={18}/><div><b>{scanMessage}</b><p>ตรวจสอบรหัส LPN และข้อมูลสินค้าก่อนดำเนินการต่อ</p></div></div>}
     {scanResults?.length===1&&<div className="form-card" style={{maxWidth:1000,marginBottom:20}}><div className="item-card-head"><div><h3>{scanResults[0].item.name||'ไม่ระบุชื่อสินค้า'}</h3><p>LPN: {scanResults[0].item.lpn} · LOT: {scanResults[0].item.lot||'—'}</p></div><span className="status-pill confirmed">พบสินค้า</span></div><div className="stat-grid"><Stat icon={<Boxes/>} label="จำนวน" value={scanResults[0].item.qty||'—'} hint={scanResults[0].item.unit||''}/><Stat icon={<PackagePlus/>} label="น้ำหนัก" value={scanResults[0].item.weight||'—'} hint="กิโลกรัม"/><Stat icon={<Database/>} label="Location" value={scanResults[0].item.location||'—'} hint="ตำแหน่งจัดเก็บ"/></div></div>}
     <div className="section-heading"><div><h2>ประวัติรอบสแกน</h2><p>ข้อมูลบันทึกไว้ในอุปกรณ์นี้จนกว่าจะเชื่อมการซิงก์ Firestore สำหรับทุกเครื่อง</p></div></div>
     <div className="form-card" style={{marginBottom:20}}><div className="form-grid"><Field label="วันที่ส่งออก"><input type="date" value={scanExportDate} onChange={e=>setScanExportDate(e.target.value)}/></Field><Field label="เลือกรอบ"><select value={scanExportSession} onChange={e=>setScanExportSession(e.target.value)}><option value="all">ทุก รอบในวันนี้</option>{scanSessions.filter(x=>x.date===scanExportDate).map(x=><option key={x.id} value={x.id}>{x.name} · {(x.records||[]).length} พาเลท</option>)}</select></Field><div className="field"><span>ส่งออก</span><button className="btn btn-primary" onClick={exportScanExcel}><Download size={16}/> ส่งออก Excel</button></div></div></div>
