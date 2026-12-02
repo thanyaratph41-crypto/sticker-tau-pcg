@@ -166,3 +166,42 @@ body{background:linear-gradient(135deg,#f7f9fd 0%,#edf3fa 100%);color:var(--pcg-
     height:min(34vh,250px);
   }
 }
+
+
+/* RT forklift crosses the entire login screen from off-canvas left to off-canvas right. */
+.pcg-login-hero .pcg-login-rt{
+  position:fixed;
+  left:0;
+  right:auto;
+  bottom:-6px;
+  width:min(43vw,590px);
+  height:min(49vh,410px);
+  z-index:1;
+  animation:pcgRtCrossScreen 22s linear infinite;
+  will-change:transform;
+}
+@keyframes pcgRtCrossScreen{
+  0%{transform:translateX(-100%)}
+  100%{transform:translateX(100vw)}
+}
+@media(max-width:900px){
+  .pcg-login-hero .pcg-login-rt{
+    left:0;
+    right:auto;
+    bottom:-4px;
+    width:50vw;
+    height:min(42vh,340px);
+  }
+}
+@media(max-width:700px){
+  .pcg-login-hero .pcg-login-rt{
+    left:0;
+    right:auto;
+    bottom:0;
+    width:56vw;
+    height:min(34vh,250px);
+  }
+}
+@media(prefers-reduced-motion:reduce){
+  .pcg-login-hero .pcg-login-rt{animation:none!important;transform:none!important;left:auto;right:2%}
+}
